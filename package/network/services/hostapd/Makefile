@@ -153,8 +153,11 @@ ifeq ($(SSL_VARIANT),wolfssl)
 endif
 
 ifeq ($(SSL_VARIANT),mbedtls)
-  DRIVER_MAKEOPTS += CONFIG_TLS=mbedtls CONFIG_SAE=y
-  TARGET_LDFLAGS += -lmbedcrypto -lmbedx509 -lmbedtls
+  # The PSA backend does not support EAP-FAST.
+  DRIVER_MAKEOPTS += CONFIG_TLS=psa CONFIG_SAE=y CONFIG_EAP_FAST=
+  DRIVER_MAKEOPTS += CONFIG_INTERNAL_DES=y CONFIG_INTERNAL_MD4=y \
+	CONFIG_INTERNAL_RC4=y CONFIG_INTERNAL_DH_GROUP5=y
+  TARGET_LDFLAGS += -lmbedtls -lmbedx509 -ltfpsacrypto
 
   ifeq ($(LOCAL_VARIANT),basic)
     DRIVER_MAKEOPTS += CONFIG_OWE=y
