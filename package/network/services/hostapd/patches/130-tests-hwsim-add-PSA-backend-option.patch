@@ -1,0 +1,540 @@
+From: Chaitanya Tata <Chaitanya.Tata@nordicsemi.no>
+Subject: [PATCH v2 3/4] tests: hwsim: Add PSA crypto backend option
+
+Offer CONFIG_TLS=psa in the hwsim example configs. Since the PSA backend
+does not yet support EAP-FAST or DPP3, those are gated out for psa;
+EAP-PWD is enabled and the MbedTLS 4.x / TF-PSA-Crypto include/library
+paths (MBEDTLS_SRC) and internal DES/MD4/RC4/DH-group-5 selections are
+set.
+
+start.sh detects a PSA hostapd build and strips the EAP-FAST items from
+the generated RADIUS auth server configuration and EAP user database, so
+the auth server starts and the hwsim tests run out of the box (the
+EAP-FAST test cases skip on their own).
+
+Teach the test cases about the mbed TLS library string so that they skip
+the features it does not support: TLS v1.0/v1.1, client session
+resumption, OCSP, PKCS#12, DES/3DES encrypted keys (including PKCS#5
+v1.5), RSA keys whose length is not a multiple of 8 bits, the secp192r1
+and secp224r1 curves, 3DES in EAP-IKEv2, and a challengePassword in the
+DPP CSR. The intermediate CA test cases use the same server certificate
+chain handling as with GnuTLS and wolfSSL, and dpp_peer_intro_failures
+compares only the private key part of the C-sign key since mbed TLS
+always encodes the public key in uncompressed form. TLS v1.3 is
+supported.
+
+dpp_pkex_hostapd_initiator is skipped when only hostapd supports DPP3:
+hostapd then falls back to PKEXv1 only after the PKEXv2 retries, which
+the test case does not wait for.
+
+pmksa_cache_preauth_wpas_oom no longer assumes that rsn_preauth_init()
+makes at least ten allocations: tls_init() does not allocate any memory
+with mbed TLS, so stop once an allocation failure is no longer
+triggered.
+
+Tested with wpa_supplicant using CONFIG_TLS=psa and hostapd using
+CONFIG_TLS=openssl.
+
+Signed-off-by: Chaitanya Tata <Chaitanya.Tata@nordicsemi.no>
+Link: https://lists.infradead.org/pipermail/hostap/2026-December/046269.html
+---
+ tests/hwsim/example-hostapd.config        | 20 +++++++++
+ tests/hwsim/example-wpa_supplicant.config | 20 +++++++++
+ tests/hwsim/start.sh                      | 17 ++++++++
+ tests/hwsim/test_ap_eap.py                | 51 ++++++++++++++++-------
+ tests/hwsim/test_dpp.py                   | 24 +++++++++--
+ tests/hwsim/test_eap_proto.py             |  4 +-
+ tests/hwsim/test_fils.py                  |  3 ++
+ tests/hwsim/test_ieee8021x.py             |  3 ++
+ tests/hwsim/test_pmksa_cache.py           | 25 +++++++----
+ tests/hwsim/test_sae.py                   |  3 ++
+ 10 files changed, 144 insertions(+), 26 deletions(-)
+
+diff --git a/tests/hwsim/example-hostapd.config b/tests/hwsim/example-hostapd.config
+index 92338aae0..57e4e00c6 100644
+--- a/tests/hwsim/example-hostapd.config
++++ b/tests/hwsim/example-hostapd.config
+@@ -5,6 +5,7 @@ CONFIG_DRIVER_NL80211=y
+ CONFIG_RSN_PREAUTH=y
+ 
+ #CONFIG_TLS=internal
++#CONFIG_TLS=psa   # MbedTLS 4 / TF-PSA-Crypto; set MBEDTLS_SRC and see src/crypto/README-psa.md
+ #CONFIG_INTERNAL_LIBTOMMATH=y
+ #CONFIG_INTERNAL_LIBTOMMATH_FAST=y
+ CONFIG_TLS=openssl
+@@ -26,7 +27,9 @@ CONFIG_EAP_SAKE=y
+ CONFIG_EAP_PAX=y
+ CONFIG_EAP_PSK=y
+ CONFIG_EAP_VENDOR_TEST=y
++ifneq ($(CONFIG_TLS), psa)
+ CONFIG_EAP_FAST=y
++endif
+ CONFIG_EAP_TEAP=y
+ CONFIG_EAP_IKEV2=y
+ CONFIG_EAP_TNC=y
+@@ -39,6 +42,21 @@ endif
+ ifeq ($(CONFIG_TLS), wolfssl)
+ CONFIG_EAP_PWD=y
+ endif
++ifeq ($(CONFIG_TLS), psa)
++CONFIG_EAP_PWD=y
++# PSA needs the MbedTLS 4 / TF-PSA-Crypto source tree; override MBEDTLS_SRC
++MBEDTLS_SRC ?= /usr/local/src/mbedtls
++CFLAGS += -I$(MBEDTLS_SRC)/include
++CFLAGS += -I$(MBEDTLS_SRC)/tf-psa-crypto/include
++CFLAGS += -I$(MBEDTLS_SRC)/tf-psa-crypto/drivers/builtin/include
++LIBS += -L$(MBEDTLS_SRC)/build/library
++LIBS_p += -L$(MBEDTLS_SRC)/build/library
++LDFLAGS += -Wl,-rpath=$(MBEDTLS_SRC)/build/library
++CONFIG_INTERNAL_DES=y
++CONFIG_INTERNAL_MD4=y
++CONFIG_INTERNAL_RC4=y
++CONFIG_INTERNAL_DH_GROUP5=y
++endif
+ CONFIG_EAP_EKE=y
+ CONFIG_PKCS12=y
+ CONFIG_RADIUS_SERVER=y
+@@ -120,7 +138,9 @@ CONFIG_FILS_SK_PFS=y
+ CONFIG_OWE=y
+ CONFIG_DPP=y
+ CONFIG_DPP2=y
++ifneq ($(CONFIG_TLS), psa)
+ CONFIG_DPP3=y
++endif
+ CONFIG_WEP=y
+ CONFIG_PASN=y
+ CONFIG_AIRTIME_POLICY=y
+diff --git a/tests/hwsim/example-wpa_supplicant.config b/tests/hwsim/example-wpa_supplicant.config
+index f3c1727f6..59b1e9dc7 100644
+--- a/tests/hwsim/example-wpa_supplicant.config
++++ b/tests/hwsim/example-wpa_supplicant.config
+@@ -3,6 +3,7 @@
+ CONFIG_TLS=openssl
+ #CONFIG_TLS=wolfssl
+ #CONFIG_TLS=internal
++#CONFIG_TLS=psa   # MbedTLS 4 / TF-PSA-Crypto; set MBEDTLS_SRC and see src/crypto/README-psa.md
+ #CONFIG_INTERNAL_LIBTOMMATH=y
+ #CONFIG_INTERNAL_LIBTOMMATH_FAST=y
+ 
+@@ -31,7 +32,9 @@ CONFIG_EAP_EKE=y
+ CONFIG_EAP_TNC=y
+ CFLAGS += -DTNC_CONFIG_FILE=\"tnc/tnc_config\"
+ LIBS += -rdynamic
++ifneq ($(CONFIG_TLS), psa)
+ CONFIG_EAP_FAST=y
++endif
+ CONFIG_EAP_TEAP=y
+ CONFIG_EAP_IKEV2=y
+ 
+@@ -41,6 +44,21 @@ endif
+ ifeq ($(CONFIG_TLS), wolfssl)
+ CONFIG_EAP_PWD=y
+ endif
++ifeq ($(CONFIG_TLS), psa)
++CONFIG_EAP_PWD=y
++# PSA needs the MbedTLS 4 / TF-PSA-Crypto source tree; override MBEDTLS_SRC
++MBEDTLS_SRC ?= /usr/local/src/mbedtls
++CFLAGS += -I$(MBEDTLS_SRC)/include
++CFLAGS += -I$(MBEDTLS_SRC)/tf-psa-crypto/include
++CFLAGS += -I$(MBEDTLS_SRC)/tf-psa-crypto/drivers/builtin/include
++LIBS += -L$(MBEDTLS_SRC)/build/library
++LIBS_p += -L$(MBEDTLS_SRC)/build/library
++LDFLAGS += -Wl,-rpath=$(MBEDTLS_SRC)/build/library
++CONFIG_INTERNAL_DES=y
++CONFIG_INTERNAL_MD4=y
++CONFIG_INTERNAL_RC4=y
++CONFIG_INTERNAL_DH_GROUP5=y
++endif
+ 
+ CONFIG_USIM_SIMULATOR=y
+ CONFIG_SIM_SIMULATOR=y
+@@ -163,7 +181,9 @@ CONFIG_PMKSA_CACHE_EXTERNAL=y
+ CONFIG_OWE=y
+ CONFIG_DPP=y
+ CONFIG_DPP2=y
++ifneq ($(CONFIG_TLS), psa)
+ CONFIG_DPP3=y
++endif
+ CONFIG_WEP=y
+ CONFIG_PASN=y
+ CONFIG_NAN_USD=y
+diff --git a/tests/hwsim/start.sh b/tests/hwsim/start.sh
+index 3da3dfeb7..7db63e178 100755
+--- a/tests/hwsim/start.sh
++++ b/tests/hwsim/start.sh
+@@ -72,6 +72,23 @@ done
+ sed "s/group=admin/group=$GROUP/;s%LOGDIR%$LOGDIR%g" "$DIR/auth_serv/as.conf" > "$LOGDIR/as.conf"
+ sed "s/group=admin/group=$GROUP/;s%LOGDIR%$LOGDIR%g" "$DIR/auth_serv/as2.conf" > "$LOGDIR/as2.conf"
+ 
++# The PSA crypto backend (CONFIG_TLS=psa) does not support EAP-FAST, so a
++# hostapd built with it rejects the EAP-FAST configuration and the EAP server
++# database entries for that method. When the RADIUS server hostapd is a PSA
++# build, strip EAP-FAST so the auth server still starts; the EAP-FAST test
++# cases skip on their own.
++if grep -q '^CONFIG_TLS=psa' "$DIR/../../hostapd/.config" 2>/dev/null; then
++    sed -E 's/\bFAST,//g; s/,FAST\b//g' \
++	"$DIR/auth_serv/eap_user.conf" | \
++	sed -E '/[[:space:]]FAST[[:space:]]*$/ s/^/#/' > "$LOGDIR/eap_user.conf"
++    for f in as.conf as2.conf; do
++	sed -i -E '/^(pac_opaque_encr_key|eap_fast_a_id|eap_fast_a_id_info)=/d' \
++	    "$LOGDIR/$f"
++	sed -i "s%eap_user_file=auth_serv/eap_user.conf%eap_user_file=$LOGDIR/eap_user.conf%" \
++	    "$LOGDIR/$f"
++    done
++fi
++
+ unset VM
+ if [ "$1" = "VM" ]; then
+     VM="y"
+diff --git a/tests/hwsim/test_ap_eap.py b/tests/hwsim/test_ap_eap.py
+index c168011b9..f445d908d 100644
+--- a/tests/hwsim/test_ap_eap.py
++++ b/tests/hwsim/test_ap_eap.py
+@@ -86,6 +86,8 @@ def check_ext_cert_check_support(dev):
+ 
+ def check_ocsp_support(dev):
+     tls = dev.request("GET tls_library")
++    if tls.startswith("mbed TLS"):
++        raise HwsimSkip("OCSP not supported with this TLS library: " + tls)
+     #if tls.startswith("internal"):
+     #    raise HwsimSkip("OCSP not supported with this TLS library: " + tls)
+     #if "BoringSSL" in tls:
+@@ -95,12 +97,22 @@ def check_ocsp_support(dev):
+ 
+ def check_pkcs5_v15_support(dev):
+     tls = dev.request("GET tls_library")
+-    if "BoringSSL" in tls or "GnuTLS" in tls:
++    if "BoringSSL" in tls or "GnuTLS" in tls or tls.startswith("mbed TLS"):
+         raise HwsimSkip("PKCS#5 v1.5 not supported with this TLS library: " + tls)
+ 
++def check_des_support(dev):
++    tls = dev.request("GET tls_library")
++    if tls.startswith("mbed TLS"):
++        raise HwsimSkip("DES not supported with this TLS library: " + tls)
++
++def check_rsa_unaligned_key_support(dev):
++    tls = dev.request("GET tls_library")
++    if tls.startswith("mbed TLS"):
++        raise HwsimSkip("RSA key length not a multiple of 8 bits not supported with this TLS library: " + tls)
++
+ def check_tls13_support(dev):
+     tls = dev.request("GET tls_library")
+-    ok = ['run=OpenSSL', 'wolfSSL']
++    ok = ['run=OpenSSL', 'wolfSSL', 'mbed TLS']
+     for s in ok:
+         if s in tls:
+             return
+@@ -120,7 +132,7 @@ def check_pkcs12_support(dev):
+     tls = dev.request("GET tls_library")
+     #if tls.startswith("internal"):
+     #    raise HwsimSkip("PKCS#12 not supported with this TLS library: " + tls)
+-    if tls.startswith("wolfSSL"):
++    if tls.startswith("wolfSSL") or tls.startswith("mbed TLS"):
+         raise HwsimSkip("PKCS#12 not supported with this TLS library: " + tls)
+ 
+ def check_dh_dsa_support(dev):
+@@ -2629,6 +2641,7 @@ def test_ap_wpa2_eap_tls(dev, apdev):
+ 
+ def test_eap_tls_pkcs8_pkcs5_v2_des3(dev, apdev):
+     """WPA2-Enterprise connection using EAP-TLS and PKCS #8, PKCS #5 v2 DES3 key"""
++    check_des_support(dev[0])
+     params = hostapd.wpa2_eap_params(ssid="test-wpa2-eap")
+     hapd = hostapd.add_ap(apdev[0], params)
+     eap_connect(dev[0], hapd, "TLS", "tls user", ca_cert="auth_serv/ca.pem",
+@@ -2665,6 +2678,7 @@ def test_ap_wpa2_eap_tls_blob(dev, apdev):
+ 
+ def test_ap_wpa2_eap_tls_blob_pem(dev, apdev):
+     """WPA2-Enterprise connection using EAP-TLS and config blobs (PEM)"""
++    check_des_support(dev[0])
+     params = hostapd.wpa2_eap_params(ssid="test-wpa2-eap")
+     hapd = hostapd.add_ap(apdev[0], params)
+     cert = read_pem("auth_serv/ca.pem", decode=False)
+@@ -4963,7 +4977,7 @@ def test_ap_wpa2_eap_tls_intermediate_ca(dev, apdev, params):
+     params["private_key"] = "auth_serv/iCA-server/server.key"
+     hostapd.add_ap(apdev[0], params)
+     tls = dev[0].request("GET tls_library")
+-    if "GnuTLS" in tls or "wolfSSL" in tls:
++    if "GnuTLS" in tls or "wolfSSL" in tls or tls.startswith("mbed TLS"):
+         ca_cert = "auth_serv/iCA-user/ca-and-root.pem"
+         client_cert = "auth_serv/iCA-user/user_and_ica.pem"
+     else:
+@@ -5029,6 +5043,7 @@ def test_ap_wpa2_eap_tls_intermediate_ca_ocsp_sha1(dev, apdev, params):
+     run_ap_wpa2_eap_tls_intermediate_ca_ocsp(dev, apdev, params, "-sha1")
+ 
+ def run_ap_wpa2_eap_tls_intermediate_ca_ocsp(dev, apdev, params, md):
++    check_ocsp_support(dev[0])
+     params = int_eap_server_params()
+     params["ca_cert"] = "auth_serv/iCA-server/ca-and-root.pem"
+     params["server_cert"] = "auth_serv/iCA-server/server.pem"
+@@ -5038,7 +5053,7 @@ def run_ap_wpa2_eap_tls_intermediate_ca_ocsp(dev, apdev, params, md):
+     try:
+         hostapd.add_ap(apdev[0], params)
+         tls = dev[0].request("GET tls_library")
+-        if "GnuTLS" in tls or "wolfSSL" in tls:
++        if "GnuTLS" in tls or "wolfSSL" in tls or tls.startswith("mbed TLS"):
+             ca_cert = "auth_serv/iCA-user/ca-and-root.pem"
+             client_cert = "auth_serv/iCA-user/user_and_ica.pem"
+         else:
+@@ -5074,7 +5089,7 @@ def run_ap_wpa2_eap_tls_intermediate_ca_ocsp_revoked(dev, apdev, params, md):
+     try:
+         hostapd.add_ap(apdev[0], params)
+         tls = dev[0].request("GET tls_library")
+-        if "GnuTLS" in tls or "wolfSSL" in tls:
++        if "GnuTLS" in tls or "wolfSSL" in tls or tls.startswith("mbed TLS"):
+             ca_cert = "auth_serv/iCA-user/ca-and-root.pem"
+             client_cert = "auth_serv/iCA-user/user_and_ica.pem"
+         else:
+@@ -5124,7 +5139,7 @@ def test_ap_wpa2_eap_tls_intermediate_ca_ocsp_multi_missing_resp(dev, apdev, par
+     try:
+         hostapd.add_ap(apdev[0], params)
+         tls = dev[0].request("GET tls_library")
+-        if "GnuTLS" in tls or "wolfSSL" in tls:
++        if "GnuTLS" in tls or "wolfSSL" in tls or tls.startswith("mbed TLS"):
+             ca_cert = "auth_serv/iCA-user/ca-and-root.pem"
+             client_cert = "auth_serv/iCA-user/user_and_ica.pem"
+         else:
+@@ -5191,7 +5206,7 @@ def test_ap_wpa2_eap_tls_intermediate_ca_ocsp_multi(dev, apdev, params):
+ 
+         hostapd.add_ap(apdev[0], params)
+         tls = dev[0].request("GET tls_library")
+-        if "GnuTLS" in tls or "wolfSSL" in tls:
++        if "GnuTLS" in tls or "wolfSSL" in tls or tls.startswith("mbed TLS"):
+             ca_cert = "auth_serv/iCA-user/ca-and-root.pem"
+             client_cert = "auth_serv/iCA-user/user_and_ica.pem"
+         else:
+@@ -6271,15 +6286,17 @@ def test_ap_wpa2_eap_tls_versions(dev, apdev):
+     if tls.startswith("wolfSSL"):
+         check_tls_ver(dev[0], hapd,
+                       "tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=1", "TLSv1.2")
+-    elif tls.startswith("internal"):
++    elif tls.startswith("internal") or tls.startswith("mbed TLS"):
+         check_tls_ver(dev[0], hapd,
+                       "tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=1", "TLSv1.2")
+-    check_tls_ver(dev[1], hapd,
+-                  "tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=0 tls_disable_tlsv1_2=1", "TLSv1.1")
+-    check_tls_ver(dev[2], hapd,
+-                  "tls_disable_tlsv1_0=0 tls_disable_tlsv1_1=1 tls_disable_tlsv1_2=1", "TLSv1")
++    if not tls.startswith("mbed TLS"):
++        # mbed TLS 3.0 and newer support only TLS v1.2 and v1.3
++        check_tls_ver(dev[1], hapd,
++                      "tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=0 tls_disable_tlsv1_2=1", "TLSv1.1")
++        check_tls_ver(dev[2], hapd,
++                      "tls_disable_tlsv1_0=0 tls_disable_tlsv1_1=1 tls_disable_tlsv1_2=1", "TLSv1")
+     if "run=OpenSSL 1.1.1" in tls or "run=OpenSSL 3." in tls or \
+-       tls.startswith("wolfSSL"):
++       tls.startswith("wolfSSL") or tls.startswith("mbed TLS"):
+         check_tls_ver(dev[0], hapd,
+                       "tls_disable_tlsv1_0=1 tls_disable_tlsv1_1=1 tls_disable_tlsv1_2=1 tls_disable_tlsv1_3=0", "TLSv1.3")
+ 
+@@ -6300,7 +6317,11 @@ def test_ap_wpa2_eap_tls_versions_server(dev, apdev):
+     tests = [("TLSv1", "[ENABLE-TLSv1.0][DISABLE-TLSv1.1][DISABLE-TLSv1.2][DISABLE-TLSv1.3]"),
+              ("TLSv1.1", "[ENABLE-TLSv1.0][ENABLE-TLSv1.1][DISABLE-TLSv1.2][DISABLE-TLSv1.3]"),
+              ("TLSv1.2", "[ENABLE-TLSv1.0][ENABLE-TLSv1.1][ENABLE-TLSv1.2][DISABLE-TLSv1.3]")]
++    tls = dev[0].request("GET tls_library")
+     for exp, flags in tests:
++        if exp != "TLSv1.2" and tls.startswith("mbed TLS"):
++            # mbed TLS 3.0 and newer support only TLS v1.2 and v1.3
++            continue
+         hapd.disable()
+         hapd.set("tls_flags", flags)
+         hapd.enable()
+@@ -7284,6 +7305,7 @@ def test_ap_wpa2_eap_sim_db_sqlite(dev, apdev, params):
+ 
+ def test_eap_tls_sha512(dev, apdev, params):
+     """EAP-TLS with SHA512 signature"""
++    check_rsa_unaligned_key_support(dev[0])
+     params = int_eap_server_params()
+     params["ca_cert"] = "auth_serv/sha512-ca.pem"
+     params["server_cert"] = "auth_serv/sha512-server.pem"
+@@ -7305,6 +7327,7 @@ def test_eap_tls_sha512(dev, apdev, params):
+ 
+ def test_eap_tls_sha384(dev, apdev, params):
+     """EAP-TLS with SHA384 signature"""
++    check_rsa_unaligned_key_support(dev[0])
+     params = int_eap_server_params()
+     params["ca_cert"] = "auth_serv/sha512-ca.pem"
+     params["server_cert"] = "auth_serv/sha384-server.pem"
+diff --git a/tests/hwsim/test_dpp.py b/tests/hwsim/test_dpp.py
+index a581ca730..cb2747abd 100644
+--- a/tests/hwsim/test_dpp.py
++++ b/tests/hwsim/test_dpp.py
+@@ -2973,10 +2973,12 @@ def test_dpp_pkex_v2_hostapd_responder(dev, apdev):
+ 
+ def test_dpp_pkex_hostapd_initiator(dev, apdev):
+     """DPP PKEX with hostapd as initiator"""
+-    check_dpp_capab(dev[0])
++    ver = check_dpp_capab(dev[0])
+     hapd = hostapd.add_ap(apdev[0], {"ssid": "unconfigured",
+                                      "channel": "6"})
+-    check_dpp_capab(hapd)
++    if check_dpp_capab(hapd) >= 3 and ver < 3:
++        # hostapd falls back to PKEXv1 only after the PKEXv2 retries
++        raise HwsimSkip("PKEXv2 not supported by the responder")
+     conf_id = dev[0].dpp_configurator_add()
+     dev[0].set("dpp_configurator_params",
+                " conf=ap-dpp configurator=%d" % conf_id)
+@@ -5293,7 +5295,13 @@ def run_dpp_peer_intro_failures(dev, apdev):
+     conf_id2 = dev[0].dpp_configurator_add(key=csign)
+     csign2 = dev[0].request("DPP_CONFIGURATOR_GET_KEY %d" % conf_id2)
+ 
+-    if csign != csign2:
++    tls = dev[0].request("GET tls_library")
++    if tls.startswith("mbed TLS"):
++        # mbed TLS always encodes the public key in uncompressed form, so
++        # compare only the private key part of the ECPrivateKey structure.
++        if csign[14:78] != csign2[14:78]:
++            raise Exception("Unexpected difference in configurator key")
++    elif csign != csign2:
+         raise Exception("Unexpected difference in configurator key")
+ 
+     cmd = "DPP_CONFIGURATOR_SIGN  conf=ap-dpp configurator=%d" % conf_id
+@@ -7456,11 +7464,18 @@ def dpp_enterprise(dev, apdev, params, ca_delay, dpp_test=0, ca_wait=None):
+         dev[0].set("dpp_config_processing", "0", allow_fail=True)
+         dev[1].set("dpp_test", "0", allow_fail=True)
+ 
++def check_dpp_csr_support(dev):
++    tls = dev.request("GET tls_library")
++    if tls.startswith("mbed TLS"):
++        # https://github.com/Mbed-TLS/mbedtls/issues/4886
++        raise HwsimSkip("CSR challengePassword not supported with this TLS library: " + tls)
++
+ def run_dpp_enterprise(dev, apdev, params, ca_delay=0, ca_wait=None):
+     if not cryptography_imported:
+         raise HwsimSkip("cryptography python module not available")
+     check_dpp_capab(dev[0])
+     check_dpp_capab(dev[1])
++    check_dpp_csr_support(dev[0])
+ 
+     cert_file = params['prefix'] + ".cert.pem"
+     pkcs7_file = params['prefix'] + ".pkcs7.der"
+@@ -7576,6 +7591,7 @@ def test_dpp_enterprise_reject(dev, apdev, params):
+     """DPP and enterprise EAP-TLS provisioning and CSR getting rejected"""
+     check_dpp_capab(dev[0])
+     check_dpp_capab(dev[1])
++    check_dpp_csr_support(dev[0])
+ 
+     conf_id = dev[1].dpp_configurator_add()
+     id0 = dev[0].dpp_bootstrap_gen(chan="81/1", mac=True)
+@@ -7679,6 +7695,7 @@ def test_dpp_enterprise_tcp(dev, apdev, params):
+ def run_dpp_enterprise_tcp(dev, apdev, params):
+     check_dpp_capab(dev[0])
+     check_dpp_capab(dev[1])
++    check_dpp_csr_support(dev[0])
+ 
+     cap_lo = params['prefix'] + ".lo.pcap"
+ 
+@@ -7764,6 +7781,7 @@ def test_dpp_enterprise_tcp2(dev, apdev, params):
+ def run_dpp_enterprise_tcp2(dev, apdev, params):
+     check_dpp_capab(dev[0])
+     check_dpp_capab(dev[1])
++    check_dpp_csr_support(dev[0])
+ 
+     cap_lo = params['prefix'] + ".lo.pcap"
+ 
+diff --git a/tests/hwsim/test_eap_proto.py b/tests/hwsim/test_eap_proto.py
+index 747af17a1..22cdf4228 100644
+--- a/tests/hwsim/test_eap_proto.py
++++ b/tests/hwsim/test_eap_proto.py
+@@ -17,7 +17,7 @@ import time
+ 
+ import hostapd
+ from utils import *
+-from test_ap_eap import check_eap_capa, check_hlr_auc_gw_support, int_eap_server_params
++from test_ap_eap import check_eap_capa, check_hlr_auc_gw_support, int_eap_server_params, check_des_support
+ 
+ try:
+     import OpenSSL
+@@ -5798,6 +5798,8 @@ def test_eap_proto_aka_prime_errors(dev, apdev):
+ def test_eap_proto_ikev2(dev, apdev):
+     """EAP-IKEv2 protocol tests"""
+     check_eap_capa(dev[0], "IKEV2")
++    # The SAi1 proposals used in these tests use ENCR_3DES
++    check_des_support(dev[0])
+ 
+     global eap_proto_ikev2_test_done
+     eap_proto_ikev2_test_done = False
+diff --git a/tests/hwsim/test_fils.py b/tests/hwsim/test_fils.py
+index 7ea3b94ca..91dc04bac 100644
+--- a/tests/hwsim/test_fils.py
++++ b/tests/hwsim/test_fils.py
+@@ -1493,6 +1493,9 @@ def check_ec_group(dev, group):
+     tls = dev.request("GET tls_library")
+     if tls.startswith("wolfSSL"):
+         return
++    if int(group) in [25, 26] and tls.startswith("mbed TLS"):
++        # TF-PSA-Crypto 1.x does not support secp192r1 or secp224r1
++        raise HwsimSkip("EC group not supported")
+     if int(group) in [25]:
+         if not (tls.startswith("OpenSSL") and ("build=OpenSSL" in tls) and ("run=OpenSSL" in tls)):
+             raise HwsimSkip("EC group not supported")
+diff --git a/tests/hwsim/test_ieee8021x.py b/tests/hwsim/test_ieee8021x.py
+index 7453aecba..283ace13a 100644
+--- a/tests/hwsim/test_ieee8021x.py
++++ b/tests/hwsim/test_ieee8021x.py
+@@ -15,6 +15,7 @@ import hostapd
+ import hwsim_utils
+ from utils import *
+ from tshark import run_tshark
++from test_ap_eap import check_tls_session_resumption_capa
+ 
+ logger = logging.getLogger()
+ 
+@@ -355,6 +356,8 @@ def run_ieee8021x_reauth_peap(dev, apdev, phase2_auth):
+     params["ssid"] = "ieee8021x-open"
+     params["ieee8021x"] = "1"
+     hapd = hostapd.add_ap(apdev[0], params)
++    if not phase2_auth:
++        check_tls_session_resumption_capa(dev[0], hapd)
+ 
+     phase1 = "phase2_auth=2" if phase2_auth else ""
+     dev[0].connect("ieee8021x-open", key_mgmt="IEEE8021X", eapol_flags="0",
+diff --git a/tests/hwsim/test_pmksa_cache.py b/tests/hwsim/test_pmksa_cache.py
+index e10a452c6..96921ffd9 100644
+--- a/tests/hwsim/test_pmksa_cache.py
++++ b/tests/hwsim/test_pmksa_cache.py
+@@ -977,14 +977,23 @@ def test_pmksa_cache_preauth_wpas_oom(dev, apdev):
+                 password_hex="0123456789abcdef0123456789abcdef",
+                 bssid=apdev[0]['bssid'])
+     for i in range(1, 11):
+-        with alloc_fail(dev[0], i, "rsn_preauth_init"):
+-            res = dev[0].request("PREAUTH f2:11:22:33:44:55").strip()
+-            logger.info("Iteration %d - PREAUTH command results: %s" % (i, res))
+-            for j in range(10):
+-                state = dev[0].request('GET_ALLOC_FAIL')
+-                if state.startswith('0:'):
+-                    break
+-                time.sleep(0.05)
++        if "OK" not in dev[0].request("TEST_ALLOC_FAIL %d:rsn_preauth_init" % i):
++            raise Exception("TEST_ALLOC_FAIL failed")
++        res = dev[0].request("PREAUTH f2:11:22:33:44:55").strip()
++        logger.info("Iteration %d - PREAUTH command results: %s" % (i, res))
++        for j in range(10):
++            state = dev[0].request('GET_ALLOC_FAIL')
++            if state.startswith('0:'):
++                break
++            time.sleep(0.05)
++        dev[0].request("TEST_ALLOC_FAIL 0:")
++        if not state.startswith('0:'):
++            # The number of allocations depends on the TLS library
++            # (e.g., tls_init() may not allocate any memory).
++            if i == 1:
++                raise Exception("Allocation failure not triggered")
++            logger.info("No more allocations to fail after %d" % (i - 1))
++            break
+ 
+ def test_pmksa_cache_ctrl(dev, apdev):
+     """PMKSA cache control interface operations"""
+diff --git a/tests/hwsim/test_sae.py b/tests/hwsim/test_sae.py
+index f7bca82d1..f5c70eb03 100644
+--- a/tests/hwsim/test_sae.py
++++ b/tests/hwsim/test_sae.py
+@@ -2432,6 +2432,9 @@ def run_sae_pwe_group(dev, apdev, group):
+     tls = dev[0].request("GET tls_library")
+     if group == 25 and "run=BoringSSL" in tls:
+         raise HwsimSkip("Group 15 not supported")
++    if group == 25 and tls.startswith("mbed TLS"):
++        # TF-PSA-Crypto 1.x does not support secp192r1
++        raise HwsimSkip("Group 25 not supported")
+     if group in [27, 28, 29, 30]:
+         if tls.startswith("OpenSSL") and ("run=OpenSSL" in tls):
+             logger.info("Add Brainpool EC groups since OpenSSL is new enough")
