@@ -237,6 +237,7 @@ int selfsigned(char **arg)
 	mbedtls_pk_context key;
 	mbedtls_x509write_cert cert;
 	unsigned char serial[8];
+	size_t serial_offset;
 	mbedtls_x509_san_list *san_list = NULL, *san_prev = NULL, *san_cur = NULL;
 	/*support
 	- MBEDTLS_X509_SAN_DNS_NAME
@@ -434,11 +435,25 @@ int selfsigned(char **arg)
 		return 1;
 	}
 
-	if (getrandom(serial, sizeof(serial), 0) != (ssize_t) sizeof(serial)) {
-		fprintf(stderr, "error: failed to generate serial number\n");
+	do {
+		if (getrandom(serial, sizeof(serial), 0) != (ssize_t) sizeof(serial)) {
+			fprintf(stderr, "error: failed to generate serial number\n");
+			return 1;
+		}
+
+		/* DER integers have no redundant leading zeros. The writer
+		 * adds a sign byte if the first nonzero byte needs one.
+		 */
+		serial_offset = 0;
+		while (serial_offset < sizeof(serial) && !serial[serial_offset])
+			serial_offset++;
+	} while (serial_offset == sizeof(serial));
+
+	if (mbedtls_x509write_crt_set_serial_raw(&cert, serial + serial_offset,
+					       sizeof(serial) - serial_offset)) {
+		fprintf(stderr, "error: failed to set serial number\n");
 		return 1;
 	}
-	mbedtls_x509write_crt_set_serial_raw(&cert, serial, sizeof(serial));
 
 	if (pem) {
 		if (mbedtls_x509write_crt_pem(&cert, (void *) buf, sizeof(buf)) < 0) {
