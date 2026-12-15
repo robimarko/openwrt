@@ -1,0 +1,119 @@
+Subject: [PATCH] crypto_mbedtls: support Mbed TLS 4
+
+Use the new key parsing and signing APIs, which obtain randomness from
+PSA. Read the raw public key from the DER BIT STRING so existing APK
+key fingerprints remain the same without using private Mbed TLS APIs.
+
+--- a/libapk/crypto_mbedtls.c
++++ b/libapk/crypto_mbedtls.c
+@@ -11,9 +11,13 @@
+ #include <sys/random.h>
+ #include <unistd.h>
+ 
++#include <mbedtls/version.h>
+ #include <mbedtls/platform.h>
+ #include <mbedtls/md.h>
+ #include <mbedtls/pk.h>
++#if MBEDTLS_VERSION_MAJOR >= 4
++#include <mbedtls/asn1.h>
++#endif
+ 
+ #ifdef MBEDTLS_PSA_CRYPTO_C
+ #include <psa/crypto.h>
+@@ -35,8 +39,13 @@
+ static struct apk_mbed_digest *mbed_digest(struct apk_digest_ctx *dctx) { return dctx->priv; };
+ static struct apk_mbed_pkey *mbed_pkey(struct apk_pkey *pkey) { return pkey->priv; };
+ 
++#if MBEDTLS_VERSION_MAJOR >= 4
++/* Allow room for the DER SubjectPublicKeyInfo wrapper around the key. */
++#define APK_ENC_KEY_MAX_LENGTH		(PSA_EXPORT_PUBLIC_KEY_MAX_SIZE + 64)
++#else
+ /* based on mbedtls' internal pkwrite.h calculations */
+ #define APK_ENC_KEY_MAX_LENGTH          (38 + 2 * MBEDTLS_MPI_MAX_SIZE)
++#endif
+ 
+ static inline const mbedtls_md_type_t apk_digest_alg_to_mbedtls_type(uint8_t alg) {
+ 	switch (alg) {
+@@ -151,6 +160,36 @@
+ 	return 0;
+ }
+ 
++static int apk_mbedtls_write_pubkey(mbedtls_pk_context *pk, unsigned char *buf,
++				    size_t size, unsigned char **key)
++{
++	unsigned char *end = buf + size;
++
++#if MBEDTLS_VERSION_MAJOR >= 4
++	size_t len;
++	int ret = mbedtls_pk_write_pubkey_der(pk, buf, size);
++
++	if (ret < 0) return ret;
++	*key = end - ret;
++
++	/* APK hashes the BIT STRING payload, without the algorithm
++	 * identifier and other SubjectPublicKeyInfo metadata. */
++	if ((ret = mbedtls_asn1_get_tag(key, end, &len,
++				       MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) != 0)
++		return ret;
++	if ((ret = mbedtls_asn1_get_tag(key, end, &len,
++				       MBEDTLS_ASN1_CONSTRUCTED | MBEDTLS_ASN1_SEQUENCE)) != 0)
++		return ret;
++	*key += len;
++	if ((ret = mbedtls_asn1_get_bitstring_null(key, end, &len)) != 0)
++		return ret;
++	return len;
++#else
++	*key = end;
++	return mbedtls_pk_write_pubkey(key, buf, pk);
++#endif
++}
++
+ static int apk_pkey_fingerprint(struct apk_pkey *pkey)
+ {
+ 	struct apk_mbed_pkey *mp = mbed_pkey(pkey);
+@@ -159,10 +198,8 @@
+ 	unsigned char *c;
+ 	int len, r = -APKE_CRYPTO_ERROR;
+ 
+-	c = pub + APK_ENC_KEY_MAX_LENGTH;
+-
+-	// key is written backwards into pub starting at c!
+-	if ((len = mbedtls_pk_write_pubkey(&c, pub, &mp->pk)) < 0) return -APKE_CRYPTO_ERROR;
++	len = apk_mbedtls_write_pubkey(&mp->pk, pub, sizeof pub, &c);
++	if (len < 0) return -APKE_CRYPTO_ERROR;
+ 	if (!mbedtls_md(apk_digest_alg_to_mdinfo(APK_DIGEST_SHA512), c, len, dig)) {
+ 		memcpy(pkey->id, dig, sizeof pkey->id);
+ 		r = 0;
+@@ -182,6 +219,7 @@
+ 	}
+ }
+ 
++#if MBEDTLS_VERSION_MAJOR < 4
+ static int apk_mbedtls_random(void *ctx, unsigned char *out, size_t len)
+ {
+ 	while (len) {
+@@ -196,7 +234,23 @@
+ 	return 0;
+ }
+ 
+-#if MBEDTLS_VERSION_NUMBER >= 0x03000000
++#endif
++
++#if MBEDTLS_VERSION_MAJOR >= 4
++static inline int apk_mbedtls_parse_privkey(struct apk_pkey *pkey, const unsigned char *buf, size_t blen)
++{
++	return mbedtls_pk_parse_key(&mbed_pkey(pkey)->pk, buf, blen, NULL, 0);
++}
++
++static inline int apk_mbedtls_sign(struct apk_pkey *pkey, uint8_t alg, struct apk_digest *dig,
++				   unsigned char *sig, size_t *sig_len)
++{
++	struct apk_mbed_pkey *mp = mbed_pkey(pkey);
++
++	return mbedtls_pk_sign(&mp->pk, apk_digest_alg_to_mbedtls_type(alg),
++			       dig->data, dig->len, sig, *sig_len, sig_len);
++}
++#elif MBEDTLS_VERSION_NUMBER >= 0x03000000
+ static inline int apk_mbedtls_parse_privkey(struct apk_pkey *pkey, const unsigned char *buf, size_t blen)
+ {
+ 	return mbedtls_pk_parse_key(&mbed_pkey(pkey)->pk, buf, blen, NULL, 0, apk_mbedtls_random, NULL);
